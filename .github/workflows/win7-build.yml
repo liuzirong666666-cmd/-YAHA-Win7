@@ -21,7 +21,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force diagnostics | Out-Null
-          git clone --depth 1 --branch 1.9.0 https://github.com/Cysharp/YetAnotherHttpHandler.git upstream
+          git clone --depth 1 --branch 1.11.7 https://github.com/Cysharp/YetAnotherHttpHandler.git upstream
           if ($LASTEXITCODE -ne 0) { throw 'Upstream checkout failed' }
           git -C upstream rev-parse HEAD | Set-Content diagnostics/source-commit.txt
           Copy-Item upstream/native/Cargo.lock diagnostics/Cargo.lock
@@ -72,6 +72,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Import inspection failed' }
           & $dumpbin.FullName /exports $dll | Set-Content diagnostics/exports.txt
           if ($LASTEXITCODE -ne 0) { throw 'Export inspection failed' }
+          $expected = 'yaha_build_client yaha_client_config_add_client_auth_certificates yaha_client_config_add_client_auth_key yaha_client_config_add_override_server_name yaha_client_config_add_root_certificates yaha_client_config_connect_timeout yaha_client_config_http2_adaptive_window yaha_client_config_http2_initial_connection_window_size yaha_client_config_http2_initial_max_send_streams yaha_client_config_http2_initial_stream_window_size yaha_client_config_http2_keep_alive_interval yaha_client_config_http2_keep_alive_timeout yaha_client_config_http2_keep_alive_while_idle yaha_client_config_http2_max_concurrent_reset_streams yaha_client_config_http2_max_frame_size yaha_client_config_http2_max_send_buf_size yaha_client_config_http2_only yaha_client_config_pool_idle_timeout yaha_client_config_pool_max_idle_per_host yaha_client_config_set_server_certificate_verification_handler yaha_client_config_skip_certificate_verification yaha_complete_task yaha_dispose_context yaha_dispose_runtime yaha_free_byte_buffer yaha_get_last_error yaha_init_context yaha_init_runtime yaha_request_abort yaha_request_begin yaha_request_complete_body yaha_request_destroy yaha_request_new yaha_request_response_get_header_key yaha_request_response_get_header_value yaha_request_response_get_headers_count yaha_request_response_get_trailers_count yaha_request_response_get_trailers_key yaha_request_response_get_trailers_value yaha_request_set_has_body yaha_request_set_header yaha_request_set_method yaha_request_set_uri yaha_request_set_version yaha_request_write_body'.Split(' ')
+          $actual = @(Get-Content diagnostics/exports.txt | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(yaha_\w+)') { $Matches[1] } })
+          $diff = @(Compare-Object ($expected | Sort-Object) ($actual | Sort-Object))
+          "Expected exports: $($expected.Count); actual exports: $($actual.Count)" | Set-Content diagnostics/export-check.txt
+          $diff | Out-String | Add-Content diagnostics/export-check.txt
+          if ($diff.Count -ne 0 -or $actual.Count -ne 45) { throw 'Public native API export names mismatch' }
           Get-FileHash -Algorithm SHA256 $dll | Format-List | Out-File diagnostics/sha256.txt
           $known = 'WaitOnAddress|WakeByAddressAll|WakeByAddressSingle|ProcessPrng|GetSystemTimePreciseAsFileTime'
           if (Select-String -Path diagnostics/imports.txt -Pattern "\b($known)\b") {
@@ -83,16 +89,16 @@ jobs:
         shell: pwsh
         run: |
           $dll = Join-Path $PWD "build-output/$env:RUST_TARGET/release/yaha_native.dll"
-          python -c "import ctypes,sys; ctypes.WinDLL(sys.argv[1]); print('DLL loaded on modern Windows build host')" $dll
+          python -c "import ctypes,sys; d=ctypes.WinDLL(sys.argv[1]); d.yaha_init_runtime.argtypes=[ctypes.c_int]; d.yaha_init_runtime.restype=ctypes.c_void_p; d.yaha_dispose_runtime.argtypes=[ctypes.c_void_p]; d.yaha_dispose_runtime.restype=None; p=d.yaha_init_runtime(2); assert p, 'runtime init returned null'; d.yaha_dispose_runtime(p); print('DLL load and runtime init/dispose passed on modern Windows host')" $dll
           if ($LASTEXITCODE -ne 0) { throw 'Host load test failed' }
           New-Item -ItemType Directory -Force candidate | Out-Null
           Copy-Item $dll candidate/yaha_native.dll
           Copy-Item upstream/LICENSE candidate/LICENSE
           if (Test-Path upstream/THIRD-PARTY-NOTICES) { Copy-Item upstream/THIRD-PARTY-NOTICES candidate/ }
           @'
-          Experimental build of upstream YetAnotherHttpHandler 1.9.0.
+          Experimental build of upstream YetAnotherHttpHandler 1.11.7.
           Not verified on Windows 7. Not a verified drop-in replacement for any application.
-          Host load and selected static import checks are not full ABI or network tests.
+          Host load, runtime initialization and export-name checks are not full ABI or network tests.
           Use only in an independent test harness; preserve TLS verification.
           '@ | Set-Content candidate/README.txt
 
