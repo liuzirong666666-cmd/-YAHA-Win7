@@ -42,6 +42,14 @@ jobs:
           $targetDir = Join-Path $PWD 'build-output'
           Push-Location upstream/native
           try {
+            cargo "+$env:RUST_TOOLCHAIN" fetch --locked --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { throw 'Fetching locked MSVC dependencies failed' }
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $libs = Get-ChildItem (Join-Path $cargoHome 'registry/src') -Recurse -File -Filter 'windows.0.48.5.lib' | Where-Object { $_.FullName -match 'windows_x86_64_msvc-0\.48\.5' }
+            if (-not $libs) { throw 'Locked x64 import library not found' }
+            $libDir = ($libs | Select-Object -First 1).Directory.FullName
+            $env:LIB = "$libDir;$env:LIB"
+            "Using locked MSVC import library: $libDir" | Set-Content (Join-Path (Split-Path $log) 'link-library.txt')
             cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p yaha_native --target $env:RUST_TARGET --target-dir $targetDir -Z build-std 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed; see build.log' }
           } finally {
