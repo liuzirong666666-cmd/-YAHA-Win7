@@ -1,0 +1,107 @@
+name: YAHA Win7 experimental build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/win7-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      RUST_TOOLCHAIN: nightly-2025-08-26
+      RUST_TARGET: x86_64-win7-windows-msvc
+    steps:
+      - name: Fetch upstream release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force diagnostics | Out-Null
+          git clone --depth 1 --branch 1.9.0 https://github.com/Cysharp/YetAnotherHttpHandler.git upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream checkout failed' }
+          git -C upstream rev-parse HEAD | Set-Content diagnostics/source-commit.txt
+          Copy-Item upstream/native/Cargo.lock diagnostics/Cargo.lock
+
+      - name: Install Rust compiler and standard library sources
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rust-src
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain install failed' }
+          rustc "+$env:RUST_TOOLCHAIN" -vV | Set-Content diagnostics/rustc.txt
+          rustc "+$env:RUST_TOOLCHAIN" --print target-list | Select-String $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Rust target check failed' }
+
+      - name: Compile upstream native library for Windows 7
+        shell: pwsh
+        run: |
+          $log = Join-Path $PWD 'diagnostics/build.log'
+          $targetDir = Join-Path $PWD 'build-output'
+          Push-Location upstream/native
+          try {
+            cargo "+$env:RUST_TOOLCHAIN" build --locked --release -p yaha_native --target $env:RUST_TARGET --target-dir $targetDir -Z build-std 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed; see build.log' }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Inspect native imports and exports
+        shell: pwsh
+        run: |
+          $dll = Join-Path $PWD "build-output/$env:RUST_TARGET/release/yaha_native.dll"
+          if (-not (Test-Path $dll)) { throw 'Expected native library missing' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual C++ tools missing' }
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          & $dumpbin.FullName /headers $dll | Set-Content diagnostics/headers.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE header inspection failed' }
+          & $dumpbin.FullName /imports $dll | Set-Content diagnostics/imports.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Import inspection failed' }
+          & $dumpbin.FullName /exports $dll | Set-Content diagnostics/exports.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Export inspection failed' }
+          Get-FileHash -Algorithm SHA256 $dll | Format-List | Out-File diagnostics/sha256.txt
+          $known = 'WaitOnAddress|WakeByAddressAll|WakeByAddressSingle|ProcessPrng|GetSystemTimePreciseAsFileTime'
+          if (Select-String -Path diagnostics/imports.txt -Pattern "\b($known)\b") {
+            throw 'Known unsupported Win7 static import remains; no candidate artifact published'
+          }
+          if (-not (Select-String -Path diagnostics/headers.txt -Pattern '8664 machine')) { throw 'Expected x64 image missing' }
+
+      - name: Smoke test loading on build host
+        shell: pwsh
+        run: |
+          $dll = Join-Path $PWD "build-output/$env:RUST_TARGET/release/yaha_native.dll"
+          python -c "import ctypes,sys; ctypes.WinDLL(sys.argv[1]); print('DLL loaded on modern Windows build host')" $dll
+          if ($LASTEXITCODE -ne 0) { throw 'Host load test failed' }
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          Copy-Item $dll candidate/yaha_native.dll
+          Copy-Item upstream/LICENSE candidate/LICENSE
+          if (Test-Path upstream/THIRD-PARTY-NOTICES) { Copy-Item upstream/THIRD-PARTY-NOTICES candidate/ }
+          @'
+          Experimental build of upstream YetAnotherHttpHandler 1.9.0.
+          Not verified on Windows 7. Not a verified drop-in replacement for any application.
+          Host load and selected static import checks are not full ABI or network tests.
+          Use only in an independent test harness; preserve TLS verification.
+          '@ | Set-Content candidate/README.txt
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win7-build-diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload experimental upstream library
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaha-win7-experimental
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
