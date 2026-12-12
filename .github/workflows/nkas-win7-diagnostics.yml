@@ -22,7 +22,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force diagnostics | Out-Null
-          git clone --depth 1 --branch master https://github.com/megumiss/NIKKEAutoScript.git upstream
+          git init upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Source init failed' }
+          git -C upstream fetch --depth 1 https://github.com/megumiss/NIKKEAutoScript.git 5337e0c7fa3d5370438d29fa8eba990d264bc228
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned source fetch failed' }
+          git -C upstream checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed' }
           git -C upstream rev-parse HEAD | Set-Content diagnostics/source-commit.txt
           Copy-Item upstream/webapp/src-tauri/Cargo.toml diagnostics/
@@ -66,6 +70,33 @@ jobs:
             }
             if ($patchedCount -eq 0) { throw 'Expected ctor platform predicate not found; review dependency source' }
             "Patched files: $patchedCount" | Add-Content $patchLog
+            # Only redirect three documented legacy COM exports; preserve signatures and implementations.
+            $comLog = Join-Path (Split-Path $log) 'com-compatibility.txt'
+            $comNames = @('CoTaskMemFree', 'CoTaskMemAlloc', 'CoCreateFreeThreadedMarshaler')
+            $seen = @{}
+            $winCrates = @(Get-ChildItem $registry -Directory | ForEach-Object { Get-ChildItem $_.FullName -Directory } | Where-Object { $_.Name -match '^windows(?:-sys|-core|-result|-future)?-\d' })
+            foreach ($crate in $winCrates) {
+              $files = @(Get-ChildItem (Join-Path $crate.FullName 'src') -Recurse -File -Filter '*.rs' | Select-String -SimpleMatch '"combase.dll"' -List | ForEach-Object { $_.Path })
+              foreach ($file in $files) {
+                $original = [IO.File]::ReadAllText($file)
+                $updated = $original
+                foreach ($name in $comNames) {
+                  $pattern = '(?m)(")combase\.dll("(?=[^\r\n]*\bfn\s+' + $name + '\s*\())'
+                  $count = [regex]::Matches($updated, $pattern).Count
+                  if ($count -gt 0) {
+                    $updated = [regex]::Replace($updated, $pattern, '$1ole32.dll$2')
+                    $seen[$name] = $true
+                    "$($crate.Name): $name ($count declarations)" | Add-Content $comLog
+                  }
+                }
+                if ($updated -cne $original) {
+                  [IO.File]::WriteAllText($file, $updated, [Text.UTF8Encoding]::new($false))
+                }
+              }
+            }
+            foreach ($name in $comNames) {
+              if (-not $seen.ContainsKey($name)) { throw "Expected COM declaration not found: $name" }
+            }
             $libs = @(Get-ChildItem (Join-Path $cargoHome 'registry/src') -Recurse -File -Filter 'windows*.lib' | Where-Object { $_.FullName -match 'windows_x86_64_msvc-[^\\/]+' })
             $dirs = @($libs | ForEach-Object { $_.Directory.FullName } | Sort-Object -Unique)
             if ($dirs.Count -gt 0) { $env:LIB = (($dirs -join ';') + ';' + $env:LIB) }
