@@ -18,6 +18,10 @@ jobs:
       RUST_TARGET: x86_64-win7-windows-msvc
       CARGO_TERM_COLOR: never
     steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Get public upstream desktop source
         shell: pwsh
         run: |
@@ -130,11 +134,54 @@ jobs:
           'Static inspection only; no real Windows 7 runtime or backend tests performed.' | Add-Content diagnostics/compatibility-summary.txt
           if ($matchesFound.Count -gt 0) { throw 'Potential Win7-incompatible imports remain' }
 
-      - name: Upload diagnostic reports only
+      - name: Upload diagnostic reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nkas-win7-diagnostics
           path: diagnostics/
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Prepare experimental executable and corresponding source
+        if: success()
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "build-output/$env:RUST_TARGET/release/nkas.exe"
+          if (-not (Test-Path $exe -PathType Leaf)) { throw 'Executable missing' }
+          if (-not (Select-String -Path diagnostics/headers.txt -Pattern '8664 machine')) { throw 'Expected x64 PE image missing' }
+          New-Item -ItemType Directory -Force candidate, corresponding-source | Out-Null
+          Copy-Item $exe candidate/nkas.exe
+          Copy-Item upstream/LICENSE candidate/LICENSE
+          Copy-Item diagnostics/sha256.txt candidate/
+          $archive = Join-Path $PWD 'corresponding-source/upstream-source.zip'
+          git -C upstream archive --format=zip "--output=$archive" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Copy-Item .github/workflows/nkas-win7-diagnostics.yml corresponding-source/build-workflow.yml
+          Copy-Item diagnostics/source-commit.txt, diagnostics/rustc.txt, diagnostics/Cargo.lock, diagnostics/ctor-compatibility.txt, diagnostics/com-compatibility.txt corresponding-source/
+          @'
+          Experimental desktop compatibility build. The build targets Windows 7 x64.
+          Only compilation and selected static imports have been checked.
+          No Windows 7 runtime, WebView2, backend or application integration test has been performed.
+          Do not treat this artifact as an official or verified replacement.
+          The corresponding source artifact contains the pinned upstream source and exact build recipe, including dependency compatibility changes.
+          No application security checks or input drivers have been changed.
+          '@ | Set-Content candidate/README.txt
+
+      - name: Upload corresponding source and build recipe
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nkas-win7-corresponding-source
+          path: corresponding-source/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload experimental desktop executable
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nkas-win7-experimental
+          path: candidate/
+          if-no-files-found: error
           retention-days: 7
