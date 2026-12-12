@@ -37,7 +37,7 @@ jobs:
           $targets = rustc "+$env:RUST_TOOLCHAIN" --print target-list
           if ($LASTEXITCODE -ne 0 -or $env:RUST_TARGET -notin $targets) { throw 'Win7 target unavailable' }
 
-      - name: Compile unchanged desktop source for Win7
+      - name: Compile desktop source with dependency compatibility diagnostics
         shell: pwsh
         run: |
           $log = Join-Path $PWD 'diagnostics/build.log'
@@ -47,6 +47,25 @@ jobs:
             cargo "+$env:RUST_TOOLCHAIN" fetch --locked --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw 'Fetching locked desktop dependencies failed' }
             $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            # Backport Windows target identification from the ctor upstream Win7 fix.
+            # Preserve constructor and destructor execution; do not suppress the macro error.
+            $registry = Join-Path $cargoHome 'registry/src'
+            $patchLog = Join-Path (Split-Path $log) 'ctor-compatibility.txt'
+            $patchedCount = 0
+            $crateDirs = @(Get-ChildItem $registry -Directory | ForEach-Object { Get-ChildItem $_.FullName -Directory } | Where-Object { $_.Name -in @('ctor-0.8.0', 'dtor-0.3.0') })
+            foreach ($crate in $crateDirs) {
+              foreach ($source in (Get-ChildItem (Join-Path $crate.FullName 'src') -Recurse -File -Filter '*.rs')) {
+                $original = [IO.File]::ReadAllText($source.FullName)
+                $updated = $original.Replace('target_vendor = "pc"', 'target_os = "windows"')
+                if ($updated -cne $original) {
+                  [IO.File]::WriteAllText($source.FullName, $updated, [Text.UTF8Encoding]::new($false))
+                  "$($crate.Name): $($source.Name)" | Add-Content $patchLog
+                  $patchedCount++
+                }
+              }
+            }
+            if ($patchedCount -eq 0) { throw 'Expected ctor platform predicate not found; review dependency source' }
+            "Patched files: $patchedCount" | Add-Content $patchLog
             $libs = @(Get-ChildItem (Join-Path $cargoHome 'registry/src') -Recurse -File -Filter 'windows*.lib' | Where-Object { $_.FullName -match 'windows_x86_64_msvc-[^\\/]+' })
             $dirs = @($libs | ForEach-Object { $_.Directory.FullName } | Sort-Object -Unique)
             if ($dirs.Count -gt 0) { $env:LIB = (($dirs -join ';') + ';' + $env:LIB) }
